@@ -1,5 +1,6 @@
 const { Sequelize } = require('sequelize');
 const initModels = require('../models/init_models');
+const mysql2 = require("mysql2");
 
 class DBConnection {
     constructor() {
@@ -12,6 +13,7 @@ class DBConnection {
             port: config.port || 5432,
             dialect: config.dialect || 'postgres',
             logging: false,
+            dialectModule: config.dialect === 'mysql' ? mysql2 : undefined,
         });
         this.sequelize.authenticate();
         this.models = initModels(this.sequelize);

@@ -26,6 +26,7 @@ const configurationProvider = {
         assignGroupMembers: null,
         createGroup: null,
         updateGroup: null,
+        getUserInfo: null,
         userModel: null
     },
 
@@ -64,6 +65,33 @@ class Service {
                 phoneNumber: null
             },
         };
+    }
+
+    /**
+     * Helper: Get the correct quote character for identifiers based on dialect
+     */
+    _getQuoteChar() {
+        return this.dbconfig.dialect === 'mysql' ? '`' : '"';
+    }
+
+    /**
+     * Helper: Get the correct LIKE operator (case‑insensitive)
+     */
+    _getLikeOperator() {
+        return this.dbconfig.dialect === 'mysql' ? 'LIKE' : 'ILIKE';
+    }
+
+    /**
+     * Helper: Build a case‑insensitive LIKE condition for a column (positional placeholder)
+     */
+    _buildLikeCondition(column) {
+        const quote = this._getQuoteChar();
+        const likeOp = this._getLikeOperator();
+        if (this.dbconfig.dialect === 'mysql') {
+            return `LOWER(${quote}${column}${quote}) ${likeOp} LOWER(?)`;
+        } else {
+            return `${quote}${column}${quote} ${likeOp} ?`;
+        }
     }
 
     /**
@@ -114,21 +142,20 @@ class Service {
         const tableName = this.userModel.name;
         const modelColumns = this.userModel.columns;
 
-        // Step 1: Fetch DB columns from information_schema
+        // Use positional placeholder for MySQL/PostgreSQL compatibility
         const query = `
-        SELECT column_name 
+        SELECT column_name as "column_name"
         FROM information_schema.columns
-        WHERE table_name = :tableName
+        WHERE table_name = ?
     `;
 
         const dbCols = await sequelize.query(query, {
             type: QueryTypes.SELECT,
-            replacements: { tableName }
+            replacements: [tableName]
         });
 
         const existingColumns = dbCols.map(c => c.column_name);
 
-        // Step 2: Collect expected columns from config
         const requiredColumns = [];
         Object.values(modelColumns).forEach(colObj => {
             if (Array.isArray(colObj.columns)) {
@@ -136,7 +163,6 @@ class Service {
             }
         });
 
-        // Step 3: Find missing columns
         const missing = requiredColumns.filter(col => !existingColumns.includes(col));
 
         if (missing.length > 0) {
@@ -151,28 +177,19 @@ class Service {
 
     /**
      * ⚡ INIT FUNCTION (MAIN ENTRYPOINT)
-     * Handles:
-     *   - File System
-     *   - Validate Config
-     *   - DB Connect
-     *   - Sync Tables
-     *   - Bind Services
      */
     async init({ dbconfig, userModel }) {
         try {
-            /** 1. Build Upload Directories (Async Safe) */
             await fileManager?.buildStorageEnv();
-            /** 2. Set Config */
             this.dbconfig = { ...this.dbconfig, ...dbconfig };
             this.userModel = { ...this.userModel, ...userModel };
-            /** 3. Validate */
             this.validateConfig();
-            /** 4. Connect Database */
             dbConnection.dbHandleConnection(this.dbconfig);
             await this.dbValidation();
-
-            /** 5. Sync */
             await syncDatabase();
+
+            // Get dialect-specific helpers
+            const quote = this._getQuoteChar();
 
             /***************************************************************************
              * SERVICES
@@ -180,6 +197,7 @@ class Service {
 
             /**
              * GET ALL USERS
+             * Fully positional placeholders, dialect‑aware LIKE
              */
             const getAllUsers = async ({
                 currentPage = 1,
@@ -193,46 +211,42 @@ class Service {
 
                     const tableName = this.userModel.name;
                     const columns = this.userModel.columns;
+                    const idColumn = columns.id.columns[0];
 
                     currentPage = Number(currentPage);
                     totalRecords = Number(totalRecords);
-
                     const offset = (currentPage - 1) * totalRecords;
                     const limit = totalRecords;
 
-                    let whereParts = ["1 = 1"];
-                    let replacements = {
-                        search: `%${search}%`,
-                        offset,
-                        limit
-                    };
+                    // Build WHERE clauses and replacements array (positional only)
+                    let whereConditions = [];
+                    let replacements = [];
 
-                    /* ---------------- SEARCH FILTER ---------------- */
+                    // 1. Search filter (case‑insensitive across all non‑id columns)
                     if (search) {
-                        const likeConditions = [];
-
+                        const searchPattern = `%${search}%`;
+                        const searchParts = [];
                         Object.keys(columns).forEach(key => {
                             (columns[key].columns || []).forEach(col => {
                                 if (col !== "id") {
-                                    likeConditions.push(`"${col}" ILIKE :search`);
+                                    searchParts.push(this._buildLikeCondition(col));
+                                    replacements.push(searchPattern);
                                 }
                             });
                         });
-
-                        if (likeConditions.length > 0) {
-                            whereParts.push(`(${likeConditions.join(" OR ")})`);
+                        if (searchParts.length) {
+                            whereConditions.push(`(${searchParts.join(" OR ")})`);
                         }
                     }
 
-                    /* ---------------- EXCLUDE CURRENT USER ---------------- */
+                    // 2. Exclude current user
                     if (userId) {
-                        whereParts.push(`"${columns.id.columns[0]}" != :currentUserId`);
-                        replacements.currentUserId = Number(userId);
+                        whereConditions.push(`${quote}${idColumn}${quote} != ?`);
+                        replacements.push(Number(userId));
                     }
 
-                    /* ---------------- MODULE VALUE = 1 (CHAT USERS ONLY) ---------------- */
+                    // 3. Module = 1 : only users that have chatted with current user
                     let chatUserIds = [];
-
                     if (Number(moduleValue) === 1) {
                         const messageModel = models.message;
 
@@ -247,12 +261,11 @@ class Service {
                             attributes: [
                                 [
                                     Sequelize.literal(`
-                            DISTINCT CASE
-                                WHEN "fromUserId" = ${Number(userId)}
-                                THEN "toUserId"
-                                ELSE "fromUserId"
-                            END
-                        `),
+                                        DISTINCT CASE
+                                            WHEN fromUserId = ${Number(userId)} THEN toUserId
+                                            ELSE fromUserId
+                                        END
+                                    `),
                                     "userId"
                                 ]
                             ],
@@ -263,7 +276,6 @@ class Service {
                             .map(u => u.userId)
                             .filter(id => id && id !== Number(userId));
 
-                        /* ❗ NO MESSAGES → RETURN EMPTY RESULT */
                         if (chatUserIds.length === 0) {
                             return {
                                 status: "success",
@@ -275,91 +287,104 @@ class Service {
                             };
                         }
 
-                        whereParts.push(`"${columns.id.columns[0]}" IN (:chatUserIds)`);
-                        replacements.chatUserIds = chatUserIds;
+                        const inPlaceholders = chatUserIds.map(() => '?').join(',');
+                        whereConditions.push(`${quote}${idColumn}${quote} IN (${inPlaceholders})`);
+                        replacements.push(...chatUserIds);
                     }
 
-                    const whereSQL = whereParts.join(" AND ");
+                    const whereSQL = whereConditions.length ? `WHERE ${whereConditions.join(" AND ")}` : "";
 
-                    /* ---------------- COUNT QUERY ---------------- */
+                    // COUNT query
                     const countQuery = `
-            SELECT COUNT(*) AS count
-            FROM "${tableName}"
-            WHERE ${whereSQL}
-        `;
-
+                        SELECT COUNT(*) AS count
+                        FROM ${quote}${tableName}${quote}
+                        ${whereSQL}
+                    `;
                     const [{ count }] = await sequelize.query(countQuery, {
                         type: QueryTypes.SELECT,
-                        replacements
+                        replacements: replacements
                     });
 
                     const totalPages = Math.ceil(count / totalRecords);
+                    if (totalPages === 0 || count === 0) {
+                        return {
+                            status: "success",
+                            currentPage,
+                            totalPages: 0,
+                            totalRecords: 0,
+                            limit: totalRecords,
+                            data: []
+                        };
+                    }
 
-                    /* ---------------- SELECT COLUMNS ---------------- */
+                    // Build SELECT columns
                     const dbColumns = [];
                     Object.values(columns).forEach(colObj => {
                         colObj.columns.forEach(col => {
                             if (!dbColumns.includes(col)) dbColumns.push(col);
                         });
                     });
+                    const selectCols = dbColumns.map(c => `${quote}${c}${quote}`).join(", ");
 
-                    const selectCols = dbColumns.map(c => `"${c}"`).join(", ");
-
-                    /* ---------------- USERS QUERY ---------------- */
+                    // Data query with MySQL‑safe LIMIT / OFFSET
                     const usersQuery = `
-            SELECT ${selectCols}
-            FROM "${tableName}"
-            WHERE ${whereSQL}
-            ORDER BY "${columns.id.columns[0]}" DESC
-            OFFSET :offset LIMIT :limit
-        `;
-
+                        SELECT ${selectCols}
+                        FROM ${quote}${tableName}${quote}
+                        ${whereSQL}
+                        ORDER BY ${quote}${idColumn}${quote} DESC
+                        LIMIT ? OFFSET ?
+                    `;
+                    const dataReplacements = [...replacements, limit, offset];
                     const users = await sequelize.query(usersQuery, {
                         type: QueryTypes.SELECT,
-                        replacements
+                        replacements: dataReplacements
                     });
 
-                    /* ---------------- MAP RESPONSE ---------------- */
+                    // Map to configured fields (concatenate multi‑column fields)
                     const mapped = users.map(row => {
                         const obj = {};
-
                         Object.keys(columns).forEach(key => {
                             const vals = (columns[key].columns || [])
                                 .map(c => row[c])
                                 .filter(Boolean);
-
                             obj[key] = vals.join(" ") || null;
                         });
-
                         return obj;
                     });
 
-                    /* ---------------- LAST MESSAGE DATA ---------------- */
-                    if (Number(moduleValue) === 1) {
+                    // Add last message data for chat module
+                    if (Number(moduleValue) === 1 && mapped.length > 0) {
+                        const userIds = users.map(u => u[idColumn]);
+                        const lastMessages = await models.message.findAll({
+                            where: {
+                                [Op.or]: userIds.flatMap(targetId => [
+                                    { fromUserId: userId, toUserId: targetId },
+                                    { fromUserId: targetId, toUserId: userId }
+                                ]),
+                                messageType: "text"
+                            },
+                            order: [['createdAt', 'DESC']],
+                            raw: true
+                        });
+                        const lastMsgMap = new Map();
+                        for (const msg of lastMessages) {
+                            const otherId = msg.fromUserId == userId ? msg.toUserId : msg.fromUserId;
+                            if (!lastMsgMap.has(otherId)) {
+                                lastMsgMap.set(otherId, msg);
+                            }
+                        }
                         for (let i = 0; i < mapped.length; i++) {
-                            const targetUserId = users[i][columns.id.columns[0]];
-
-                            const lastMessage = await models.message.findOne({
-                                where: {
-                                    [Op.or]: [
-                                        { fromUserId: userId, toUserId: targetUserId },
-                                        { fromUserId: targetUserId, toUserId: userId }
-                                    ],
-                                    messageType: "text"
-                                },
-                                order: [["createdAt", "DESC"]],
-                                raw: true
-                            });
-                            if (lastMessage) {
-                                mapped[i].messageId = lastMessage ? lastMessage.id : null;
-                                mapped[i].lastMessage = lastMessage.messageText;
-                                mapped[i].lastMessageAt = lastMessage.createdAt;
+                            const targetId = users[i][idColumn];
+                            const lastMsg = lastMsgMap.get(targetId);
+                            if (lastMsg) {
+                                mapped[i].messageId = lastMsg.id;
+                                mapped[i].lastMessage = lastMsg.messageText;
+                                mapped[i].lastMessageAt = lastMsg.createdAt;
                                 mapped[i].messageExists = true;
                             } else {
                                 mapped[i].messageExists = false;
-                            };
-                        };
-                        //Sorted message by last message time
+                            }
+                        }
                         mapped.sort((a, b) => {
                             const timeA = a.lastMessageAt ? new Date(a.lastMessageAt).getTime() : 0;
                             const timeB = b.lastMessageAt ? new Date(b.lastMessageAt).getTime() : 0;
@@ -383,7 +408,7 @@ class Service {
             };
 
             /**
-             * GET GROUPS
+             * GET GROUPS – dialect‑aware search (no Op.iLike, no schema prefix, numeric limits)
              */
             const getGroups = async ({ search = "", page = 1, limit = 10, userId = null }) => {
                 try {
@@ -392,10 +417,19 @@ class Service {
                     const group = models.group;
                     const GroupMember = models.GroupMember;
 
+                    // Ensure numeric pagination
+                    page = Number(page);
+                    limit = Number(limit);
+                    const offset = (page - 1) * limit;
+
                     const where = {};
 
                     if (search.trim() !== "") {
-                        where.name = { [Op.iLike]: `%${search.trim()}%` };
+                        if (this.dbconfig.dialect === 'mysql') {
+                            where.name = Sequelize.where(Sequelize.fn('LOWER', Sequelize.col('name')), 'LIKE', `%${search.toLowerCase()}%`);
+                        } else {
+                            where.name = { [Op.iLike]: `%${search.trim()}%` };
+                        }
                     }
 
                     if (userId) {
@@ -404,51 +438,39 @@ class Service {
                             attributes: ["groupId"],
                             raw: true
                         });
-
-                        where.id = {
-                            [Op.in]: userGroups.map(g => g.groupId)
-                        };
+                        where.id = { [Op.in]: userGroups.map(g => g.groupId) };
                     }
 
                     const { rows, count } = await group.findAndCountAll({
                         where,
                         order: [["createdAt", "DESC"]],
-                        offset: (page - 1) * limit,
-                        limit
+                        offset: offset,
+                        limit: limit
                     });
 
-                    // Get createdBy user IDs
                     const createdByUserIds = [...new Set(rows.map(row => row.createdBy).filter(id => id))];
-
-                    // Fetch createdBy user details
                     let createdByUserMap = {};
                     if (createdByUserIds.length > 0) {
+                        const quote = this._getQuoteChar();
                         const tableName = userModel.name;
                         const columns = userModel.columns;
-
-                        // Build column list
+                        const idColumn = columns.id.columns[0];
                         const dbColumns = [];
                         Object.values(columns).forEach(colObj => {
                             colObj.columns.forEach(col => {
                                 if (!dbColumns.includes(col)) dbColumns.push(col);
                             });
                         });
-
-                        const selectCols = dbColumns.map(c => `"${c}"`).join(", ");
-                        const idColumn = columns.id.columns[0];
-
+                        const selectCols = dbColumns.map(c => `${quote}${c}${quote}`).join(", ");
                         const usersQuery = `
-                SELECT ${selectCols}
-                FROM "${tableName}"
-                WHERE "${idColumn}" IN (:createdByUserIds)
-            `;
-
+                            SELECT ${selectCols}
+                            FROM ${quote}${tableName}${quote}
+                            WHERE ${quote}${idColumn}${quote} IN (${createdByUserIds.map(() => '?').join(',')})
+                        `;
                         const users = await sequelize.query(usersQuery, {
                             type: QueryTypes.SELECT,
-                            replacements: { createdByUserIds }
+                            replacements: createdByUserIds
                         });
-
-                        // Create map of userId -> user details
                         createdByUserMap = users.reduce((map, row) => {
                             const obj = {};
                             Object.keys(columns).forEach(key => {
@@ -457,19 +479,15 @@ class Service {
                                     .filter(Boolean);
                                 obj[key] = vals.join(" ") || null;
                             });
-
-                            // Get user ID
-                            const userId = row[columns.id.columns[0]];
-                            map[userId] = obj;
+                            const uid = row[columns.id.columns[0]];
+                            map[uid] = obj;
                             return map;
                         }, {});
                     }
 
-                    // Construct final response with createdBy user details
                     const groupsWithCreator = rows.map(groupItem => {
                         const groupData = groupItem.toJSON();
                         const createdByUser = createdByUserMap[groupData.createdBy] || null;
-
                         return {
                             ...groupData,
                             createdByUser: createdByUser ? {
@@ -483,10 +501,10 @@ class Service {
                         status: "success",
                         data: groupsWithCreator,
                         pagination: {
-                            currentPage: Number(page),
+                            currentPage: page,
                             totalPages: Math.ceil(count / limit),
                             totalRecords: count,
-                            limit
+                            limit: limit
                         }
                     };
 
@@ -497,8 +515,7 @@ class Service {
             };
 
             /**
-             * GET GROUP MANAGE USERS
-             * assigned: 0 = group assigned users, 1 = users not in group
+             * GET GROUP MANAGE USERS – fixed positional placeholders & LIKE
              */
             const getGroupManageUsers = async ({ groupId, assigned = 0, search = "", page = 1, limit = 10, userId = 0 }) => {
                 try {
@@ -506,91 +523,75 @@ class Service {
 
                     const tableName = this.userModel.name;
                     const columns = this.userModel.columns;
+                    const idColumn = columns.id.columns[0];
+                    const quote = this._getQuoteChar();
 
-                    // Validate group exists
-                    const group = await models.group.findOne({
-                        where: { id: Number(groupId) }
-                    });
-
+                    const group = await models.group.findOne({ where: { id: Number(groupId) } });
                     if (!group) {
                         return { status: "error", message: "Group not found" };
                     }
-                    // Get current group members
+
                     const groupMembers = await models.GroupMember.findAll({
-                        where: {
-                            groupId: Number(groupId), userId: {
-                                [Op.not]: userId
-                            }
-                        },
+                        where: { groupId: Number(groupId), userId: { [Op.not]: userId } },
                         attributes: ["userId"],
                         raw: true
                     });
+                    let groupMemberIds = groupMembers.map(m => m.userId);
 
-                    let groupMemberIds = groupMembers.map(member => member.userId);
+                    let whereConditions = [];
+                    let replacements = [];
 
-                    // Build where conditions
-                    let whereParts = ["1 = 1"];
-                    let replacements = {
-                        groupId: Number(groupId),
-                        offset: (page - 1) * limit,
-                        limit
-                    };
-
-                    // Search filter
+                    // Search filter (case‑insensitive)
                     if (search) {
-                        replacements.search = `%${search}%`;
-                        const likeConditions = [];
-
+                        const searchPattern = `%${search}%`;
+                        const searchParts = [];
                         Object.keys(columns).forEach(key => {
                             (columns[key].columns || []).forEach(col => {
                                 if (col !== "id") {
-                                    likeConditions.push(`"${col}" ILIKE :search`);
+                                    searchParts.push(this._buildLikeCondition(col));
+                                    replacements.push(searchPattern);
                                 }
                             });
                         });
-
-                        if (likeConditions.length > 0) {
-                            whereParts.push(`(${likeConditions.join(" OR ")})`);
+                        if (searchParts.length) {
+                            whereConditions.push(`(${searchParts.join(" OR ")})`);
                         }
                     }
 
-                    // Filter by assigned status
+                    // Assigned / unassigned filter
                     if (Number(assigned) === 0) {
-                        // Get assigned users (users who are in the group)
                         if (groupMemberIds.length === 0) {
-                            return {
-                                status: "success",
-                                data: [],
-                                pagination: {
-                                    currentPage: Number(page),
-                                    totalPages: 0,
-                                    totalRecords: 0,
-                                    limit
-                                }
-                            };
+                            return { status: "success", data: [], pagination: { currentPage: Number(page), totalPages: 0, totalRecords: 0, limit: Number(limit) } };
                         }
-                        whereParts.push(`"${columns.id.columns[0]}" IN (:groupMemberIds)`);
-                        replacements.groupMemberIds = groupMemberIds;
+                        const inPlaceholders = groupMemberIds.map(() => '?').join(',');
+                        whereConditions.push(`${quote}${idColumn}${quote} IN (${inPlaceholders})`);
+                        replacements.push(...groupMemberIds);
                     } else {
-                        // Get unassigned users (users not in the group)
                         if (groupMemberIds.length > 0) {
-                            whereParts.push(`"${columns.id.columns[0]}" NOT IN (:groupMemberIds)`);
-                            replacements.groupMemberIds = groupMemberIds;
+                            const notInPlaceholders = groupMemberIds.map(() => '?').join(',');
+                            whereConditions.push(`${quote}${idColumn}${quote} NOT IN (${notInPlaceholders})`);
+                            replacements.push(...groupMemberIds);
                         }
-                    };
-                    whereParts.push(`"${columns.id.columns[0]}" != ${userId}`)
-                    const whereSQL = whereParts.join(" AND ");
+                    }
+                    whereConditions.push(`${quote}${idColumn}${quote} != ?`);
+                    replacements.push(Number(userId));
+
+                    const whereSQL = `WHERE ${whereConditions.join(" AND ")}`;
+
+                    // Ensure numeric pagination
+                    page = Number(page);
+                    limit = Number(limit);
+                    const offset = (page - 1) * limit;
 
                     // Count query
                     const countQuery = `
-            SELECT COUNT(*) AS count
-            FROM "${tableName}"
-            WHERE ${whereSQL}
-        `;
-
+                        SELECT COUNT(*) AS count
+                        FROM ${quote}${tableName}${quote}
+                        ${whereSQL}
+                    `;
                     const [{ count }] = await sequelize.query(countQuery, {
                         type: QueryTypes.SELECT,
-                        replacements
+                        replacements: replacements
                     });
 
                     const totalPages = Math.ceil(count / limit);
@@ -602,55 +603,38 @@ class Service {
                             if (!dbColumns.includes(col)) dbColumns.push(col);
                         });
                     });
+                    const selectCols = dbColumns.map(c => `${quote}${c}${quote}`).join(", ");
 
-                    const selectCols = dbColumns.map(c => `"${c}"`).join(", ");
-
-                    // Users query
                     const usersQuery = `
-            SELECT ${selectCols}
-            FROM "${tableName}"
-            WHERE ${whereSQL}
-            ORDER BY "${columns.id.columns[0]}" DESC
-            OFFSET :offset LIMIT :limit
-        `;
-
+                        SELECT ${selectCols}
+                        FROM ${quote}${tableName}${quote}
+                        ${whereSQL}
+                        ORDER BY ${quote}${idColumn}${quote} DESC
+                        LIMIT ? OFFSET ?
+                    `;
+                    const usersReplacements = [...replacements, limit, offset];
                     const users = await sequelize.query(usersQuery, {
                         type: QueryTypes.SELECT,
-                        replacements
+                        replacements: usersReplacements
                     });
 
-                    // Map response
                     const mapped = users.map(row => {
                         const obj = {};
-
                         Object.keys(columns).forEach(key => {
                             const vals = (columns[key].columns || [])
                                 .map(c => row[c])
                                 .filter(Boolean);
-
                             obj[key] = vals.join(" ") || null;
                         });
-
-                        // Add assignment status
                         obj.isAssigned = Number(assigned) === 0;
-
                         return obj;
                     });
 
                     return {
                         status: "success",
                         data: mapped,
-                        pagination: {
-                            currentPage: Number(page),
-                            totalPages,
-                            totalRecords: count,
-                            limit
-                        },
-                        groupInfo: {
-                            id: group.id,
-                            name: group.name,
-                            totalMembers: groupMemberIds.length
-                        }
+                        pagination: { currentPage: page, totalPages, totalRecords: count, limit: limit },
+                        groupInfo: { id: group.id, name: group.name, totalMembers: groupMemberIds.length }
                     };
 
                 } catch (error) {
@@ -665,36 +649,15 @@ class Service {
             const createGroup = async ({ name, groupUsers = [], createdBy }) => {
                 try {
                     const { models } = configurationProvider.getConfig();
-
                     if (!name) return { status: "error", message: "Group name required" };
-
                     const exists = await models.group.findOne({ where: { name } });
-
                     if (exists) return { status: "error", message: "Group name already exists" };
-
                     const group = await models.group.create({ name, createdBy });
-
-                    await models.GroupMember.create({
-                        groupId: group.id,
-                        userId: createdBy
-                    });
-
+                    await models.GroupMember.create({ groupId: group.id, userId: createdBy });
                     for (const id of groupUsers) {
-                        await models.GroupMember.create({
-                            groupId: group.id,
-                            userId: id
-                        });
+                        await models.GroupMember.create({ groupId: group.id, userId: id });
                     }
-
-                    return {
-                        status: "success",
-                        message: "Group created",
-                        group: {
-                            id: group.id,
-                            name: group.name
-                        }
-                    };
-
+                    return { status: "success", message: "Group created", group: { id: group.id, name: group.name } };
                 } catch (error) {
                     return { status: "error", message: error };
                 }
@@ -706,129 +669,104 @@ class Service {
             const updateGroup = async ({ groupId, name, groupUsers = [] }) => {
                 try {
                     const { models } = configurationProvider.getConfig();
-
                     const group = await models.group.findOne({ where: { id: groupId } });
-
-                    if (!group) {
-                        return { status: "error", message: "Group not found" };
-                    }
-
+                    if (!group) return { status: "error", message: "Group not found" };
                     if (name) {
-                        const duplicate = await models.group.findOne({
-                            where: {
-                                name,
-                                id: { [Op.ne]: groupId }
-                            }
-                        });
-                        if (duplicate) {
-                            return { status: "error", message: "Group name already exists" };
-                        }
+                        const duplicate = await models.group.findOne({ where: { name, id: { [Op.ne]: groupId } } });
+                        if (duplicate) return { status: "error", message: "Group name already exists" };
                     }
-
-                    await models.group.update(
-                        { name },
-                        { where: { id: groupId } }
-                    );
-
-                    const existing = await models.GroupMember.findAll({
-                        where: { groupId },
-                        attributes: ["userId"],
-                        raw: true
-                    });
-
+                    await models.group.update({ name }, { where: { id: groupId } });
+                    const existing = await models.GroupMember.findAll({ where: { groupId }, attributes: ["userId"], raw: true });
                     const existingIds = existing.map(u => u.userId);
                     groupUsers = groupUsers.map(Number);
-
                     const toAdd = groupUsers.filter(id => !existingIds.includes(id));
                     const toRemove = existingIds.filter(id => !groupUsers.includes(id));
-
                     for (const id of toAdd) {
                         await models.GroupMember.create({ groupId, userId: id });
                     }
-
-                    if (toRemove.length > 0) {
-                        await models.GroupMember.destroy({
-                            where: { groupId, userId: { [Op.in]: toRemove } }
-                        });
+                    if (toRemove.length) {
+                        await models.GroupMember.destroy({ where: { groupId, userId: { [Op.in]: toRemove } } });
                     }
-
                     return { status: "success", message: "Group updated" };
-
                 } catch (error) {
                     return { status: "error", message: error };
                 }
             };
+
+            /**
+             * ASSIGN GROUP MEMBERS
+             */
             const assignGroupMembers = async ({ groupId, unlinkAssigned, notAssigned, groupName }) => {
                 const transaction = await configurationProvider.getConfig()?.sequelize?.transaction();
-
                 try {
                     const { models } = configurationProvider.getConfig();
                     if (groupName) {
-                        await models.group.update({
-                            name: groupName
-                        }, {
-                            where: { id: groupId },
-                            transaction
-                        });
-                    };
-                    /* ------------------ CHECK GROUP EXISTS ------------------ */
-                    const groupExists = await models.group.count({
-                        where: { id: groupId },
-                        transaction
-                    });
-
+                        await models.group.update({ name: groupName }, { where: { id: groupId }, transaction });
+                    }
+                    const groupExists = await models.group.count({ where: { id: groupId }, transaction });
                     if (!groupExists) {
                         await transaction.rollback();
                         return { status: "error", message: "Group does not exist!" };
                     }
-
-                    /* ------------------ UNLINK ASSIGNED USERS ------------------ */
-                    if (Array.isArray(unlinkAssigned) && unlinkAssigned.length > 0) {
-                        await models.GroupMember.destroy({
-                            where: {
-                                groupId,
-                                userId: { [Op.in]: unlinkAssigned }
-                            },
-                            transaction
-                        });
-                    };
-                    /* ------------------ ASSIGN NEW USERS ------------------ */
-                    if (Array.isArray(notAssigned) && notAssigned.length > 0) {
-
-                        // Find already existing assignments to avoid duplicates
+                    if (Array.isArray(unlinkAssigned) && unlinkAssigned.length) {
+                        await models.GroupMember.destroy({ where: { groupId, userId: { [Op.in]: unlinkAssigned } }, transaction });
+                    }
+                    if (Array.isArray(notAssigned) && notAssigned.length) {
                         const existingAssignments = await models.GroupMember.findAll({
-                            where: {
-                                groupId,
-                                userId: { [Op.in]: notAssigned }
-                            },
+                            where: { groupId, userId: { [Op.in]: notAssigned } },
                             attributes: ["userId"],
                             transaction
                         });
                         const existingUserIds = existingAssignments.map(item => item.userId);
-
-                        const newAssignments = notAssigned
-                            .filter(userId => !existingUserIds.includes(userId))
-                            .map(userId => ({
-                                groupId,
-                                userId
-                            }));
-                        if (newAssignments.length > 0) {
+                        const newAssignments = notAssigned.filter(id => !existingUserIds.includes(id)).map(userId => ({ groupId, userId }));
+                        if (newAssignments.length) {
                             await models.GroupMember.bulkCreate(newAssignments, { transaction });
-                        };
-                    };
+                        }
+                    }
                     await transaction.commit();
-
-                    return {
-                        status: "success",
-                        message: "Group details updated successfully!"
-                    };
-
+                    return { status: "success", message: "Group details updated successfully!" };
                 } catch (error) {
                     await transaction.rollback();
-                    return {
-                        status: "error",
-                        message: error
-                    };
+                    return { status: "error", message: error };
+                }
+            };
+
+            /**
+             * GET USER INFO (dialect‑aware)
+             */
+            const getUserInfo = async (userId) => {
+                try {
+                    const { sequelize } = configurationProvider.getConfig();
+                    if (!sequelize) return null;
+
+                    const tableName = this.userModel.name;
+                    const columns = this.userModel.columns;
+                    const idColumn = columns.id.columns[0];
+                    const usernameCols = columns.username.columns;
+                    const quote = this._getQuoteChar();
+
+                    let usernameExpr;
+                    if (this.dbconfig.dialect === 'mysql') {
+                        usernameExpr = `CONCAT(${usernameCols.map(c => `${quote}${c}${quote}`).join(", ' ', ")})`;
+                    } else {
+                        usernameExpr = usernameCols.map(c => `${quote}${c}${quote}`).join(" || ' ' || ");
+                    }
+
+                    const query = `
+                        SELECT ${quote}${idColumn}${quote} as id,
+                               ${usernameExpr} AS username
+                        FROM ${quote}${tableName}${quote}
+                        WHERE ${quote}${idColumn}${quote} = ?
+                        LIMIT 1
+                    `;
+                    const [user] = await sequelize.query(query, {
+                        replacements: [userId],
+                        type: QueryTypes.SELECT
+                    });
+                    return user || null;
+                } catch (error) {
+                    console.error("getUserInfo error:", error);
+                    return null;
                 }
             };
 
@@ -839,14 +777,13 @@ class Service {
                 syncDatabase,
                 models: dbConnection.models,
                 sequelize: dbConnection.sequelize,
-
-                /** Services */
                 getAllUsers,
                 getGroups,
                 getGroupManageUsers,
                 assignGroupMembers,
                 createGroup,
                 updateGroup,
+                getUserInfo,
                 userModel: this.userModel
             });
 
@@ -857,6 +794,6 @@ class Service {
             throw error;
         }
     }
-};
+}
 
 module.exports = { Service, configurationProvider };

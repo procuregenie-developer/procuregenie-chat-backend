@@ -1,6 +1,7 @@
 const { body, query, validationResult, param } = require("express-validator");
 
 const validatorHandler = (req, res, next) => {
+    console.log(req.body);
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
         return res.status(422).json({
